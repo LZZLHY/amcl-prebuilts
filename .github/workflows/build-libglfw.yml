@@ -1,0 +1,91 @@
+# amcl-prebuilts: build libglfw.so (GLFW compat + MobileGlues GL→GLES translation)
+
+name: build-libglfw
+
+on:
+  workflow_dispatch:
+    inputs:
+      mg_commit:
+        description: 'MobileGlues commit hash'
+        required: true
+      ohos_rev:
+        description: 'OHOS build revision'
+        required: true
+        default: '1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout amcl
+        uses: actions/checkout@v4
+        with:
+          repository: LZZLHY/amcl
+          path: amcl
+
+      - name: Set up OHOS sysroot
+        run: |
+          mkdir -p /opt/ohos-sysroot
+          if [ -n "${{ secrets.OHOS_SYSROOT_URL }}" ]; then
+            curl -fL "${{ secrets.OHOS_SYSROOT_URL }}" -o /tmp/sysroot.tar.gz
+            tar -xzf /tmp/sysroot.tar.gz -C /opt/ohos-sysroot --strip-components=1
+          else
+            echo "::error::OHOS_SYSROOT_URL secret not set"; exit 1
+          fi
+
+      - name: Build builder image
+        run: |
+          cd amcl/docker
+          docker build -t openjdk-ohos-builder -f Dockerfile.openjdk-ohos .
+
+      - name: Setup MG source (clone @ deps.lock pin)
+        run: |
+          cd amcl
+          bash setup_deps.sh
+
+      - name: Build libglfw.so via project CMake (subset of full HAP build)
+        run: |
+          mkdir -p output
+          docker run --rm \
+            -v "/opt/ohos-sysroot:/ohos-sysroot:ro" \
+            -v "$(pwd)/amcl:/workspace:ro" \
+            -v "$(pwd)/output:/output" \
+            openjdk-ohos-builder bash -c "
+              set -e
+              cd /tmp && cp -r /workspace/entry/src/main/cpp glfw-build
+              cd glfw-build
+              mkdir -p build && cd build
+              cmake .. -DCMAKE_TOOLCHAIN_FILE=/build/scripts/ohos.toolchain.cmake \
+                       -DCMAKE_BUILD_TYPE=Release \
+                       -DMC_OHOS_BUILD_TESTS=OFF
+              make -j\$(nproc) glfw
+              cp libglfw.so /output/
+            "
+
+      - name: Assemble release
+        id: pkg
+        run: |
+          cd output
+          tar -czf libglfw.tar.gz libglfw.so
+          sha256sum libglfw.tar.gz > SHA256SUMS
+          SHORT_MG=$(echo "${{ inputs.mg_commit }}" | cut -c1-8)
+          cat > BUILD_INFO.txt <<EOF
+          mg_commit:   ${{ inputs.mg_commit }}
+          ohos_rev:    ${{ inputs.ohos_rev }}
+          build_time:  $(date -u +%FT%TZ)
+          build_run:   ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EOF
+          echo "tag=libglfw-mg-${SHORT_MG}-${{ inputs.ohos_rev }}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.pkg.outputs.tag }}" \
+            --title "libglfw (MG ${{ inputs.mg_commit }}) for OHOS (rev ${{ inputs.ohos_rev }})" \
+            --notes-file output/BUILD_INFO.txt \
+            output/libglfw.tar.gz output/SHA256SUMS output/BUILD_INFO.txt

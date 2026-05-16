@@ -1,0 +1,96 @@
+# amcl-prebuilts: build libcurl for OHOS
+#
+# This template lives in the AMCL main repo and gets deployed to LZZLHY/amcl-prebuilts
+# as .github/workflows/build-curl.yml by scripts/deploy-amcl-prebuilts.sh.
+#
+# Triggered manually or when curl/* changes in amcl-prebuilts. Pushes a release
+# tagged `curl-<version>-ohos-<rev>` with `libcurl.so` + SHA256SUMS + BUILD_INFO.txt.
+
+name: build-curl
+
+on:
+  workflow_dispatch:
+    inputs:
+      curl_version:
+        description: 'curl version (e.g. 8.10.1)'
+        required: true
+        default: '8.10.1'
+      ohos_rev:
+        description: 'OHOS build revision (start at 1; bump when our patches change)'
+        required: true
+        default: '1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout amcl (main project)
+        uses: actions/checkout@v4
+        with:
+          repository: LZZLHY/amcl
+          path: amcl
+
+      - name: Checkout this repo (for any local overrides)
+        uses: actions/checkout@v4
+        with:
+          path: amcl-prebuilts
+
+      - name: Set up OHOS sysroot
+        run: |
+          # OHOS NDK 5.0.x sysroot (Maleoon 910 / API 12 baseline)
+          # 实际 URL 由维护者填入；GitHub-hosted runner 上从 release asset 拉
+          # 例：从 LZZLHY/amcl-prebuilts releases/download/sysroot-5.0.0 拉 ohos-sysroot.tar.gz
+          mkdir -p /opt/ohos-sysroot
+          # placeholder: maintainer fills this in when running first build
+          if [ -n "${{ secrets.OHOS_SYSROOT_URL }}" ]; then
+            curl -fL "${{ secrets.OHOS_SYSROOT_URL }}" -o /tmp/sysroot.tar.gz
+            tar -xzf /tmp/sysroot.tar.gz -C /opt/ohos-sysroot --strip-components=1
+          else
+            echo "::error::OHOS_SYSROOT_URL secret not set in this repo's settings"
+            echo "         Add it pointing to a hosted ohos-sysroot tarball (Release asset / S3)"
+            exit 1
+          fi
+
+      - name: Build openjdk-ohos-builder image
+        run: |
+          cd amcl/docker
+          docker build -t openjdk-ohos-builder -f Dockerfile.openjdk-ohos .
+
+      - name: Build libcurl
+        run: |
+          mkdir -p output
+          docker run --rm \
+            -v "/opt/ohos-sysroot:/ohos-sysroot:ro" \
+            -v "$(pwd)/amcl/docker:/build:ro" \
+            -v "$(pwd)/output:/output" \
+            -e CURL_VERSION=${{ inputs.curl_version }} \
+            openjdk-ohos-builder \
+            bash /build/build_curl_ohos.sh
+
+      - name: Compute SHA256 + assemble release
+        id: pkg
+        run: |
+          cd output
+          tar -czf libcurl.tar.gz libcurl.so curl-headers/ 2>/dev/null || tar -czf libcurl.tar.gz libcurl.so
+          sha256sum libcurl.tar.gz > SHA256SUMS
+          cat > BUILD_INFO.txt <<EOF
+          curl_version: ${{ inputs.curl_version }}
+          ohos_rev:     ${{ inputs.ohos_rev }}
+          build_time:   $(date -u +%FT%TZ)
+          build_run:    ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          builder_img:  openjdk-ohos-builder (Dockerfile sha: $(sha256sum ../amcl/docker/Dockerfile.openjdk-ohos | cut -d' ' -f1))
+          EOF
+          echo "tag=curl-${{ inputs.curl_version }}-ohos-${{ inputs.ohos_rev }}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.pkg.outputs.tag }}" \
+            --title "libcurl ${{ inputs.curl_version }} for OHOS (rev ${{ inputs.ohos_rev }})" \
+            --notes-file output/BUILD_INFO.txt \
+            output/libcurl.tar.gz output/SHA256SUMS output/BUILD_INFO.txt

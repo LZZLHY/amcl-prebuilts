@@ -1,0 +1,89 @@
+# amcl-prebuilts: build libopenal.so (OpenAL Soft + OHAudio backend) for OHOS
+
+name: build-libopenal
+
+on:
+  workflow_dispatch:
+    inputs:
+      openal_tag:
+        description: 'OpenAL Soft tag (e.g. 1.24.3)'
+        required: true
+        default: '1.24.3'
+      ohos_rev:
+        description: 'OHOS build revision'
+        required: true
+        default: '1'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout amcl
+        uses: actions/checkout@v4
+        with:
+          repository: LZZLHY/amcl
+          path: amcl
+
+      - name: Set up OHOS sysroot
+        run: |
+          mkdir -p /opt/ohos-sysroot
+          if [ -n "${{ secrets.OHOS_SYSROOT_URL }}" ]; then
+            curl -fL "${{ secrets.OHOS_SYSROOT_URL }}" -o /tmp/sysroot.tar.gz
+            tar -xzf /tmp/sysroot.tar.gz -C /opt/ohos-sysroot --strip-components=1
+          else
+            echo "::error::OHOS_SYSROOT_URL secret not set"; exit 1
+          fi
+
+      - name: Build builder image
+        run: |
+          cd amcl/docker
+          docker build -t openjdk-ohos-builder -f Dockerfile.openjdk-ohos .
+
+      - name: Setup OpenAL source (clone + apply patches)
+        run: |
+          cd amcl
+          bash setup_deps.sh
+
+      - name: Build libopenal.so
+        run: |
+          mkdir -p output
+          docker run --rm \
+            -v "/opt/ohos-sysroot:/ohos-sysroot:ro" \
+            -v "$(pwd)/amcl:/workspace:ro" \
+            -v "$(pwd)/output:/output" \
+            openjdk-ohos-builder bash -c "
+              set -e
+              cd /tmp && mkdir -p oal-build && cd oal-build
+              cmake /workspace/entry/src/main/cpp/openal \
+                -DCMAKE_TOOLCHAIN_FILE=/build/scripts/ohos.toolchain.cmake \
+                -DCMAKE_BUILD_TYPE=Release
+              make -j\$(nproc) OpenAL
+              find . -name 'libopenal.so' -exec cp {} /output/ \;
+            "
+
+      - name: Assemble release
+        id: pkg
+        run: |
+          cd output
+          tar -czf libopenal.tar.gz libopenal.so
+          sha256sum libopenal.tar.gz > SHA256SUMS
+          cat > BUILD_INFO.txt <<EOF
+          openal_tag:  ${{ inputs.openal_tag }}
+          ohos_rev:    ${{ inputs.ohos_rev }}
+          build_time:  $(date -u +%FT%TZ)
+          build_run:   ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EOF
+          echo "tag=libopenal-${{ inputs.openal_tag }}-ohos-${{ inputs.ohos_rev }}" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.pkg.outputs.tag }}" \
+            --title "libopenal (OpenAL Soft ${{ inputs.openal_tag }} + OHAudio) for OHOS (rev ${{ inputs.ohos_rev }})" \
+            --notes-file output/BUILD_INFO.txt \
+            output/libopenal.tar.gz output/SHA256SUMS output/BUILD_INFO.txt
